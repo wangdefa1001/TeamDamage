@@ -791,7 +791,10 @@ const fanComma = (v, digits = 1) => {
   const n = num(v)
   return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
-const fanPct = (v) => `${Math.round(num(v) * 1000) / 10}%`
+// 严格对齐 miao 的 Format.pct(num, 1) = (num * 1).toFixed(1) + '%'。
+// miao 的 attr.cpct / cdmg 等本来就是百分数（如 65.3），
+// 之前误写成 ×100，服务端看到 6530% 直接判「暂不支持该队伍伤害计算」。
+const fanPct = (v) => `${num(v).toFixed(1)}%`
 
 /**
  * 照搬 FanSky_Qs 的 covProfileTeyvatData。
@@ -839,8 +842,10 @@ export function profileToRoleDataFanSky(profile, uid) {
     ability3: profile.talent?.q?.level,
   }
 
+  // 原版这里直接用 a.dmg（不是上面带物理回退的 attr.dmg）：
+  // 物理角色别把物理伤害百分比灌进元素加成字段，服务端会当非法数据。
   for (const [field, key] of Object.entries(DMG_FIELDS)) {
-    data[field] = profile.elem === key ? attr.dmg : fanPct(0)
+    data[field] = profile.elem === key ? fanPct(a.dmg) : fanPct(0)
   }
   data.physical_dmg = fanPct(a.phy)
 

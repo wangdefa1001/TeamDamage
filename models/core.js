@@ -192,7 +192,7 @@ export async function team (e, body, uid, detail) {
   if (custom?.length) requestBody.custom_combo = custom
 
   logger.info(
-    `[TeamDamage] UID${uid} ${members.map(m => m.char.name).join('|')}` +
+    `[TeamDamage/${useFanSky ? 'fanSky' : 'xhh'}] UID${uid} ${members.map(m => m.char.name).join('|')}` +
       (custom ? ` 手法:${custom.map(c => (Array.isArray(c) ? `等${c[1]}s` : c)).join(' ')}` : '')
   )
 
