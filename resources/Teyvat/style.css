@@ -603,7 +603,7 @@ div.Actions > div.title::before {
 }
 
 div.Actions > div.title::after {
-    content: "默认手法可能并非最优，如需自定义操作手法请使用微信小程序";
+    content: "此处为实际使用手法 · 自定义写法见 #队伍伤害帮助";
 }
 
 div.Actions > div.act {
