@@ -12,6 +12,7 @@ import { ReturnTeamArr } from './ReturnTeamArr.js'
 import { BOT_ROOT, MIAO_RES, RES_PATH, TPL_FILE } from './paths.js'
 import {
   applyLoadoutMods,
+  buildAutoCombo,
   expandActionCodes,
   parseCombo,
   parseLoadoutMods,
@@ -196,15 +197,30 @@ export async function team (e, body, uid, detail) {
       (custom ? ` 手法:${custom.map(c => (Array.isArray(c) ? `等${c[1]}s` : c)).join(' ')}` : '')
   )
 
-  const res = useFanSky
+  let res = useFanSky
     ? await requestTeamDamageFanSky(requestBody, 20000)
     : await requestTeamDamage(requestBody, 20000)
+
+  // 无手法时服务端偶尔只给 tips 不给推荐轴：用返回的角色技能表自动补一条轴重试，
+  // 用户依然不用写手法也能出图。这是 FanSky_Qs 原版没有的兜底，只在失败时触发。
+  let autoCombo = null
+  if (useFanSky && res.ok && !res.result?.zdl_result) {
+    logger.warn(`[TeamDamage/no-axis] UID${uid} ${members.map(m => m.char.name).join('|')}`)
+    logger.warn(`[TeamDamage/request] ${JSON.stringify(requestBody)}`)
+    const fallback = buildAutoCombo(res.result, members.length)
+    if (fallback) {
+      const retry = await requestTeamDamageFanSky({ ...requestBody, custom_combo: fallback }, 20000)
+      if (retry.ok && retry.result?.zdl_result) {
+        res = retry
+        autoCombo = fallback
+      }
+    }
+  }
   if (!res.ok) {
     await e.reply(`提瓦特小助手：${res.msg}`, true)
     return true
   }
-  // 极少数配队服务端只给 tips 不给 zdl_result，原模板会渲染失败；
-  // 如实回传服务端文案，不再误导用户「换个输出位」。
+  // 自动兜底也失败才如实回传服务端文案，不再误导用户「换个输出位」。
   if (!res.result.zdl_result) {
     await e.reply(
       `提瓦特小助手：${res.result.zdl_tips1 || res.result.zdl_tips0 || '这套队伍没算出伤害'}\n` +
@@ -212,6 +228,9 @@ export async function team (e, body, uid, detail) {
       true
     )
     return true
+  }
+  if (autoCombo) {
+    await e.reply('小助手没收录这套队的推荐轴，已自动套用默认轴出图；想更精确就补一段自定义手法')
   }
 
   // 用原插件的转换函数生成原模板需要的数据结构

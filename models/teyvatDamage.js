@@ -787,14 +787,18 @@ const FAN_ATTR_CN = {
   anemo: '风', geo: '岩', phy: '物理', dendro: '草',
 }
 
-const fanComma = (v, digits = 1) => {
-  const n = num(v)
-  return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+// 严格照搬 miao 的 Format，别再用 toLocaleString / Math.round 近似：
+// Format.int   = parseInt(d)                      ← 截断，不是四舍五入
+// Format.comma = parseFloat((num*1).toFixed(fix)) 后再插千分位
+// Format.pct   = (num*1).toFixed(fix) + '%'       ← miao 的 attr 已是百分数，别再 ×100
+const fanInt = (v) => parseInt(v)
+const fanComma = (v, fix = 0) => {
+  const n = parseFloat((num(v) * 1).toFixed(fix))
+  let [integer, decimal] = String.prototype.split.call(n, '.')
+  integer = integer.replace(/\d(?=(\d{3})+$)/g, '$&,')
+  return `${integer}${fix > 0 ? '.' + (decimal || '0'.repeat(fix)) : ''}`
 }
-// 严格对齐 miao 的 Format.pct(num, 1) = (num * 1).toFixed(1) + '%'。
-// miao 的 attr.cpct / cdmg 等本来就是百分数（如 65.3），
-// 之前误写成 ×100，服务端看到 6530% 直接判「暂不支持该队伍伤害计算」。
-const fanPct = (v) => `${num(v).toFixed(1)}%`
+const fanPct = (v) => `${(num(v) * 1).toFixed(1)}%`
 
 /**
  * 照搬 FanSky_Qs 的 covProfileTeyvatData。
@@ -826,13 +830,13 @@ export function profileToRoleDataFanSky(profile, uid) {
     weapon: profile.weapon?.name || '',
     weapon_level: profile.weapon?.level,
     weapon_class: `精炼${profile.weapon?.affix}阶`,
-    hp: int(String(attr.hp ?? '').replace(/,/g, '')),
-    base_hp: int(String(attr.hpBase ?? '').replace(/,/g, '')),
-    attack: int(String(attr.atk ?? '').replace(/,/g, '')),
-    base_attack: int(String(attr.atkBase ?? '').replace(/,/g, '')),
-    defend: int(String(attr.def ?? '').replace(/,/g, '')),
-    base_defend: int(String(attr.defBase ?? '').replace(/,/g, '')),
-    element: int(String(attr.mastery ?? '').replace(/,/g, '')),
+    hp: fanInt(String(attr.hp ?? '').replace(/,/g, '')),
+    base_hp: fanInt(String(attr.hpBase ?? '').replace(/,/g, '')),
+    attack: fanInt(String(attr.atk ?? '').replace(/,/g, '')),
+    base_attack: fanInt(String(attr.atkBase ?? '').replace(/,/g, '')),
+    defend: fanInt(String(attr.def ?? '').replace(/,/g, '')),
+    base_defend: fanInt(String(attr.defBase ?? '').replace(/,/g, '')),
+    element: fanInt(String(attr.mastery ?? '').replace(/,/g, '')),
     crit: attr.cpct,
     crit_dmg: attr.cdmg,
     heal: fanPct(a.heal),
@@ -911,4 +915,34 @@ export async function requestTeamDamageFanSky(body, timeout = 20000) {
     return { ok: false, msg: json.info || json.tips || '提瓦特小助手接口无法访问或返回错误' }
   }
   return { ok: true, result: json.result }
+}
+
+/**
+ * 小助手没给推荐轴（zdl_result 为空）时，用返回里的 custom[].skill 自动组一条默认轴。
+ * 服务端对 custom_combo 的容忍度远高于内置推荐轴库，这样用户不写手法也能出图。
+ * 用不到的角色（没声明 E/Q）跳过，凑不到 2 个动作就返回 null。
+ */
+export function buildAutoCombo(result, count = 4) {
+  const customs = Array.isArray(result?.custom) ? result.custom : []
+  const combo = []
+  for (let i = 1; i <= Math.min(count, 4); i++) {
+    const entry = customs.find(c => Number(c.role_no) === i) || customs[i - 1] || {}
+    const skills = Array.isArray(entry.skill) ? entry.skill : []
+    const pick = (re) => {
+      const s = skills.find(skill => /^(e|e1|e2|q)$/.test(skill.skill_code) && re.test(skill.skill_code))
+      return s ? s.skill_code : ''
+    }
+    const e = pick(/^e/)
+    const q = pick(/^q/)
+    if (e) combo.push(i, e)
+    if (q) combo.push(i, q)
+  }
+  const actions = combo.filter(v => typeof v === 'string')
+  if (actions.length < 2) {
+    // custom 字段缺失时的兜底：给每个人补 E+Q
+    const generic = []
+    for (let i = 1; i <= Math.min(count, 4); i++) generic.push(i, 'e', i, 'q')
+    return generic
+  }
+  return combo
 }
