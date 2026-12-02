@@ -773,3 +773,137 @@ export function profileToPanel(profile) {
     relicSet: artisMark.sets || {},
   }
 }
+
+/* ───────────── FanSky_Qs 原版面板转换（无自定义手法时使用） ───────────── */
+
+/** FanSky_Qs 原 attrsKeys：小助手只认这些短名 */
+const FAN_ATTR_CN = {
+  def: '防御力', defPlus: '防御力',
+  hpPlus: '生命值', hp: '生命值',
+  atkPlus: '攻击力', atk: '攻击力',
+  recharge: '元素充能效率', mastery: '元素精通',
+  cpct: '暴击率', cdmg: '暴击伤害', heal: '治疗加成',
+  pyro: '火', hydro: '水', cryo: '冰', electro: '雷',
+  anemo: '风', geo: '岩', phy: '物理', dendro: '草',
+}
+
+const fanComma = (v, digits = 1) => {
+  const n = num(v)
+  return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+const fanPct = (v) => `${Math.round(num(v) * 1000) / 10}%`
+
+/**
+ * 照搬 FanSky_Qs 的 covProfileTeyvatData。
+ * 无自定义手法时走这条路径：服务端对 role_data 的字段口径与原版一致，
+ * 部分队伍用 xhh 的转换会被判「暂不支持该队伍」，原版不会。
+ */
+export function profileToRoleDataFanSky(profile, uid) {
+  const a = profile.attr || {}
+  const base = profile.base || {}
+  const attr = {}
+  for (const key of ['hp', 'def', 'atk', 'mastery']) {
+    const d = key === 'hp' ? 0 : 1
+    attr[key] = fanComma(a[key], d)
+    attr[`${key}Base`] = fanComma(base[key], d)
+    attr[`${key}Plus`] = fanComma(num(a[key]) - num(base[key]), d)
+  }
+  for (const key of ['cpct', 'cdmg', 'recharge', 'dmg']) {
+    const key2 = key === 'dmg' && a.phy > a.dmg ? 'phy' : key
+    attr[key] = fanPct(a[key2])
+    attr[`${key}Base`] = fanPct(base[key2])
+    attr[`${key}Plus`] = fanPct(num(a[key2]) - num(base[key2]))
+  }
+
+  const data = {
+    uid: String(uid),
+    role: profile.char?.name || profile.name,
+    role_class: profile.cons,
+    level: profile.level,
+    weapon: profile.weapon?.name || '',
+    weapon_level: profile.weapon?.level,
+    weapon_class: `精炼${profile.weapon?.affix}阶`,
+    hp: int(String(attr.hp ?? '').replace(/,/g, '')),
+    base_hp: int(String(attr.hpBase ?? '').replace(/,/g, '')),
+    attack: int(String(attr.atk ?? '').replace(/,/g, '')),
+    base_attack: int(String(attr.atkBase ?? '').replace(/,/g, '')),
+    defend: int(String(attr.def ?? '').replace(/,/g, '')),
+    base_defend: int(String(attr.defBase ?? '').replace(/,/g, '')),
+    element: int(String(attr.mastery ?? '').replace(/,/g, '')),
+    crit: attr.cpct,
+    crit_dmg: attr.cdmg,
+    heal: fanPct(a.heal),
+    recharge: attr.recharge,
+    ability1: profile.talent?.a?.level,
+    ability2: profile.talent?.e?.level,
+    ability3: profile.talent?.q?.level,
+  }
+
+  for (const [field, key] of Object.entries(DMG_FIELDS)) {
+    data[field] = profile.elem === key ? attr.dmg : fanPct(0)
+  }
+  data.physical_dmg = fanPct(a.phy)
+
+  const artisMark = safeArtisMark(profile)
+  data.artifacts = Object.entries(artisMark.sets || {})
+    .map(([name, cnt]) => `${name}${cnt}`)
+    .join('+')
+
+  const detail = []
+  let idx = 0
+  const artis = profile.artis?.artis || {}
+  for (const key of Object.keys(artis)) {
+    const arti = artis[key]
+    if (!arti) continue
+    const mark = artisMark.artis?.[key] || {}
+    const item = {
+      artifacts_name: arti.name,
+      artifacts_type: ARTI_POS[idx] || '',
+      level: arti.level,
+      maintips: FAN_ATTR_CN[arti.main?.key] || '',
+      mainvalue: String(mark.main?.value ?? '').replace(/,/g, ''),
+    }
+    let t = 0
+    for (const attKey of Object.keys(arti.attrs || {})) {
+      t++
+      const sub = arti.attrs[attKey] || {}
+      item[`tips${t}`] = `${FAN_ATTR_CN[sub.key] || ''}+${String(mark.attrs?.[attKey]?.value ?? '').replace(/,/g, '')}`
+    }
+    detail.push(item)
+    idx++
+  }
+  data.artifacts_detail = detail
+  return data
+}
+
+/**
+ * FanSky_Qs 原版请求判定：code 200 + result 存在就算成功，
+ * 不再把 zdl_tips1 当成「队伍不支持」主动拦截（这是 xhh 封装加的）。
+ */
+export async function requestTeamDamageFanSky(body, timeout = 20000) {
+  let text = ''
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeout)
+    const res = await fetch(TEAM_API, {
+      method: 'POST',
+      headers: TEYVAT_HEADERS,
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    })
+    clearTimeout(timer)
+    text = await res.text()
+  } catch (_) {
+    return { ok: false, msg: '提瓦特小助手接口无法访问或返回错误' }
+  }
+  let json
+  try {
+    json = JSON.parse(text)
+  } catch (_) {
+    return { ok: false, msg: '提瓦特小助手接口无法访问或返回错误' }
+  }
+  if (json.code !== 200 || !json.result) {
+    return { ok: false, msg: json.info || json.tips || '提瓦特小助手接口无法访问或返回错误' }
+  }
+  return { ok: true, result: json.result }
+}

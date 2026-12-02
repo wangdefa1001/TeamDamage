@@ -17,7 +17,9 @@ import {
   parseLoadoutMods,
   profileToPanel,
   profileToRoleData,
+  profileToRoleDataFanSky,
   requestTeamDamage,
+  requestTeamDamageFanSky,
   teyvatServer,
 } from './teyvatDamage.js'
 
@@ -130,6 +132,27 @@ export async function team (e, body, uid, detail) {
     members.push({ char, mods })
   }
 
+  // 有没有手法决定用哪套面板转换：
+  // 无手法 → FanSky_Qs 原版 role_data 口径（服务端推荐轴）
+  // 有手法 → xhh 口径（配合 custom_combo）
+  const useFanSky = comboTokens.length === 0
+  const roleOrder = members.map((m, idx) => ({ name: m.char.name, no: idx + 1 }))
+  let custom = null
+  if (!useFanSky) {
+    const parsed = parseCombo(comboTokens, roleOrder)
+    if (parsed.error) {
+      await e.reply(
+        `${parsed.error}\n` +
+          '手法写法：角色名+动作，动作可写 e / 长e / 短e / q / 重击(zj) / a1~a6（普攻第N段）\n' +
+          '同一角色连招可省略名字，也能连写或带次数：班尼特eq、重击5、a1*3\n' +
+          '要等一下再放技能就写 等0.5（也可写 等待0.5s）',
+        true
+      )
+      return true
+    }
+    custom = parsed.combo
+  }
+
   const player = Player.create(String(uid))
   const roleData = []
   const panels = {}
@@ -143,7 +166,9 @@ export async function team (e, body, uid, detail) {
       missing.push(member.char.name)
       continue
     }
-    const item = profileToRoleData(profile, uid)
+    const item = useFanSky
+      ? profileToRoleDataFanSky(profile, uid)
+      : profileToRoleData(profile, uid)
     const panel = profileToPanel(profile)
     const { labels, warns: modWarns } = applyLoadoutMods(item, panel, member.mods, profile)
     roleData.push(item)
@@ -163,24 +188,6 @@ export async function team (e, body, uid, detail) {
   if (warns.length) tips.push(`注意：${warns.join('；')}`)
   await e.reply(tips.join('\n'))
 
-  // 自定义手法
-  const roleOrder = roleData.map((item, idx) => ({ name: item.role, no: idx + 1 }))
-  let custom = null
-  if (comboTokens.length) {
-    const parsed = parseCombo(comboTokens, roleOrder)
-    if (parsed.error) {
-      await e.reply(
-        `${parsed.error}\n` +
-          '手法写法：角色名+动作，动作可写 e / 长e / 短e / q / 重击(zj) / a1~a6（普攻第N段）\n' +
-          '同一角色连招可省略名字，也能连写或带次数：班尼特eq、重击5、a1*3\n' +
-          '要等一下再放技能就写 等0.5（也可写 等待0.5s）',
-        true
-      )
-      return true
-    }
-    custom = parsed.combo
-  }
-
   const requestBody = { uid: String(uid), server: teyvatServer(uid), role_data: roleData }
   if (custom?.length) requestBody.custom_combo = custom
 
@@ -189,17 +196,21 @@ export async function team (e, body, uid, detail) {
       (custom ? ` 手法:${custom.map(c => (Array.isArray(c) ? `等${c[1]}s` : c)).join(' ')}` : '')
   )
 
-  const res = await requestTeamDamage(requestBody, 20000)
+  const res = useFanSky
+    ? await requestTeamDamageFanSky(requestBody, 20000)
+    : await requestTeamDamage(requestBody, 20000)
   if (!res.ok) {
-    if (/暂不支持该队伍/.test(res.msg || '')) {
-      await e.reply(
-        `小助手算不了这套队：${members.map(m => m.char.name).join('|')}\n` +
-          '把其中一位换成明确的输出位再试试~',
-        true
-      )
-      return true
-    }
-    await e.reply(res.msg)
+    await e.reply(`提瓦特小助手：${res.msg}`, true)
+    return true
+  }
+  // 极少数配队服务端只给 tips 不给 zdl_result，原模板会渲染失败；
+  // 如实回传服务端文案，不再误导用户「换个输出位」。
+  if (!res.result.zdl_result) {
+    await e.reply(
+      `提瓦特小助手：${res.result.zdl_tips1 || res.result.zdl_tips0 || '这套队伍没算出伤害'}\n` +
+        '如果小助手没收录这套队的推荐轴，可以在队伍后补一段自定义手法再试，写法见 #队伍伤害帮助',
+      true
+    )
     return true
   }
 
