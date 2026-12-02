@@ -1,0 +1,250 @@
+/**
+ * 队伍伤害核心流程
+ *
+ * 计算/换装/手法逻辑移植自 xhh-TL-modules 的 team_damage 模块；
+ * 出图仍走本插件原来的 resources/Teyvat/html.html 模板。
+ */
+import _ from 'lodash'
+import { Character, Player } from '../../miao-plugin/models/index.js'
+import puppeteer from '../../../lib/puppeteer/puppeteer.js'
+import simpleTeamDamageRes from './simpleTeamDamageRes.js'
+import { ReturnTeamArr } from './ReturnTeamArr.js'
+import { BOT_ROOT, MIAO_RES, RES_PATH, TPL_FILE } from './paths.js'
+import {
+  applyLoadoutMods,
+  expandActionCodes,
+  parseCombo,
+  parseLoadoutMods,
+  profileToPanel,
+  profileToRoleData,
+  requestTeamDamage,
+  teyvatServer,
+} from './teyvatDamage.js'
+
+const TRAVELER = ['旅行者', '空', '荧', '萤']
+
+/* ─────────────────────────── 输入解析（移植自 xhh） ─────────────────────────── */
+
+/** 这个 token 是不是动作（手法）而不是队员 */
+function isActionToken (token) {
+  const raw = String(token || '').trim()
+  if (!raw) return false
+  if (expandActionCodes(raw)) return true
+  for (let i = raw.length - 1; i >= 1; i--) {
+    if (!expandActionCodes(raw.slice(i))) continue
+    if (Character.get(raw.slice(0, i))) return true
+  }
+  return false
+}
+
+/** 把指令正文切成「队伍」与「手法」两段 */
+function splitInput (text) {
+  const raw = String(text || '')
+    .split(/[\s,，、。|]+/)
+    .map(s => s.trim())
+    .filter(s => s && !s.startsWith('@'))
+
+  // 「a1 3次」按空白切开后，把孤立的「N次」并回前一个 token
+  const tokens = []
+  for (const t of raw) {
+    if (/^\d+\s*次$/.test(t) && tokens.length) {
+      tokens[tokens.length - 1] += ` ${t}`
+      continue
+    }
+    tokens.push(t)
+  }
+
+  const team = []
+  const combo = []
+  for (const token of tokens) {
+    if (!combo.length && !isActionToken(token)) {
+      team.push(token)
+      continue
+    }
+    combo.push(token)
+  }
+  return { teamTokens: team, comboTokens: combo }
+}
+
+/** 队员 token → { name, mods, unknown }，token 形如「丝柯克换六命换精5」 */
+function parseMember (token) {
+  const parts = String(token || '')
+    .split('换')
+    .map(s => s.trim())
+    .filter(Boolean)
+  const name = parts.shift() || ''
+  const stdName = Character.get(name)?.name || name
+  const { mods, unknown } = parseLoadoutMods(parts, stdName)
+  return { name, mods, unknown }
+}
+
+/* ─────────────────────────── 主流程 ─────────────────────────── */
+
+/**
+ * @param e 事件
+ * @param {string} body 指令正文（队伍 + 可选手法）
+ * @param {string} uid 查询 UID
+ * @param {boolean} detail 是否展示伤害过程
+ */
+export async function team (e, body, uid, detail) {
+  const { teamTokens, comboTokens } = splitInput(body)
+  if (!teamTokens.length) {
+    await e.reply('没认出队伍，写法：#队伍伤害 钟离,班尼特,香菱,行秋')
+    return true
+  }
+  if (teamTokens.length > 4) {
+    await e.reply('一支队伍最多 4 个人哦~')
+    return true
+  }
+
+  // 保留原插件的队伍别名（如「神鹤万心」），单个 token 且无换装时才展开
+  if (teamTokens.length === 1 && !teamTokens[0].includes('换')) {
+    const alias = await ReturnTeamArr(teamTokens[0])
+    if (alias?.length) teamTokens.splice(0, 1, ...alias.slice(0, 4))
+  }
+
+  const members = []
+  for (const token of teamTokens) {
+    const { name, mods, unknown } = parseMember(token)
+    const char = Character.get(name)
+    if (!char || char.game !== 'gs') {
+      await e.reply(`认不出角色「${name}」，写全名或常用别名试试`)
+      return true
+    }
+    if (TRAVELER.includes(char.name)) {
+      await e.reply('旅行者的伤害小助手算不了~')
+      return true
+    }
+    if (unknown.length) {
+      await e.reply(
+        `${char.name} 的「换${unknown.join('换')}」看不懂\n` +
+          '支持：换武器名（讨龙 / 息灾 / 专武）/ 换4千岩 / 换绝缘 / 换2追忆2如雷 / 换六命 / 换精5 / 换天赋101313 / 换90级',
+        true
+      )
+      return true
+    }
+    if (members.some(m => m.char.id === char.id)) {
+      await e.reply(`队伍里重复出现了「${char.name}」`)
+      return true
+    }
+    members.push({ char, mods })
+  }
+
+  const player = Player.create(String(uid))
+  const roleData = []
+  const panels = {}
+  const modLabels = {}
+  const warns = []
+  const missing = []
+
+  for (const member of members) {
+    const profile = player.getProfile(member.char.id)
+    if (!profile?.hasData) {
+      missing.push(member.char.name)
+      continue
+    }
+    const item = profileToRoleData(profile, uid)
+    const panel = profileToPanel(profile)
+    const { labels, warns: modWarns } = applyLoadoutMods(item, panel, member.mods, profile)
+    roleData.push(item)
+    panels[member.char.name] = panel
+    if (labels.length) modLabels[member.char.name] = labels
+    warns.push(...modWarns)
+  }
+
+  if (missing.length) {
+    await e.reply(`UID${uid} 缺少 ${missing.join('|')} 的面板\n请先 #更新面板 再来~`)
+    return true
+  }
+
+  const modSummary = Object.entries(modLabels).map(([name, labels]) => `${name}：${labels.join(' / ')}`)
+  const tips = [`UID${uid}：${members.map(m => m.char.name).join('|')}`]
+  if (modSummary.length) tips.push(`换装：${modSummary.join('；')}`)
+  if (warns.length) tips.push(`注意：${warns.join('；')}`)
+  await e.reply(tips.join('\n'))
+
+  // 自定义手法
+  const roleOrder = roleData.map((item, idx) => ({ name: item.role, no: idx + 1 }))
+  let custom = null
+  if (comboTokens.length) {
+    const parsed = parseCombo(comboTokens, roleOrder)
+    if (parsed.error) {
+      await e.reply(
+        `${parsed.error}\n` +
+          '手法写法：角色名+动作，动作可写 e / 长e / 短e / q / 重击(zj) / a1~a6（普攻第N段）\n' +
+          '同一角色连招可省略名字，也能连写或带次数：班尼特eq、重击5、a1*3\n' +
+          '要等一下再放技能就写 等0.5（也可写 等待0.5s）',
+        true
+      )
+      return true
+    }
+    custom = parsed.combo
+  }
+
+  const requestBody = { uid: String(uid), server: teyvatServer(uid), role_data: roleData }
+  if (custom?.length) requestBody.custom_combo = custom
+
+  logger.info(
+    `[TeamDamage] UID${uid} ${members.map(m => m.char.name).join('|')}` +
+      (custom ? ` 手法:${custom.map(c => (Array.isArray(c) ? `等${c[1]}s` : c)).join(' ')}` : '')
+  )
+
+  const res = await requestTeamDamage(requestBody, 20000)
+  if (!res.ok) {
+    if (/暂不支持该队伍/.test(res.msg || '')) {
+      await e.reply(
+        `小助手算不了这套队：${members.map(m => m.char.name).join('|')}\n` +
+          '把其中一位换成明确的输出位再试试~',
+        true
+      )
+      return true
+    }
+    await e.reply(res.msg)
+    return true
+  }
+
+  // 用原插件的转换函数生成原模板需要的数据结构
+  const data = await simpleTeamDamageRes(res.result, panels)
+  for (const key in panels) {
+    if (data.avatars?.[key] && panels[key].weapon?.imgPath) {
+      data.avatars[key].weapon.imgPath = panels[key].weapon.imgPath
+    }
+  }
+
+  const ScreenData = screenData(e, data, detail)
+  const img = await puppeteer.screenshot('TeamDamage', ScreenData)
+  await e.reply(img)
+  return true
+}
+
+function screenData (e, data, detail) {
+  const RoleData = JSON.parse(data.pie_data)
+  const DamageMap = RoleData.map(item => item.damage)
+  const total = DamageMap.reduce((prev, cur) => prev + cur, 0)
+  const percent = DamageMap.map(item => (item / total).toFixed(2))
+  const RoleColor = JSON.parse(data.pie_color)
+  const NameChar = RoleData.map(item => item.char)
+  const Result = { percent, RoleColor, NameChar }
+  const Result2 = RoleData.reduce((acc, d, i) => {
+    acc[d.char] = { name: d.char, damage: d.damage, color: RoleColor[i] }
+    return acc
+  }, {})
+
+  return {
+    version: 'standalone+xhh',
+    YunzaiName: 'TeamDamage',
+    YunzaiVersion: 'standalone+xhh',
+    result: Result2,
+    RoleData,
+    quality: 100,
+    AcgBg: '',
+    Bing: Result,
+    detail,
+    data,
+    cwd: BOT_ROOT,
+    saveId: e.user_id,
+    miaoRes: MIAO_RES,
+    tplFile: TPL_FILE,
+    pluResPath: `${RES_PATH}/`
+  }
+}

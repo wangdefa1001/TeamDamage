@@ -1,0 +1,12 @@
+{
+  "name": "team-damage",
+  "version": "1.0.0",
+  "description": "从 FanSky_Qs 单独抽取的队伍伤害功能（Yunzai-Bot / Miao-Yunzai）",
+  "author": "extracted from FanSky_Qs by AFanSKyQs",
+  "type": "module",
+  "dependencies": {
+    "lodash": "^4.17.21",
+    "node-fetch": "^2.7.0",
+    "yaml": "^2.3.4"
+  }
+}
