@@ -66,6 +66,23 @@ const TEYVAT_HEADERS = {
 
 const TEAM_API = 'https://api.lelaer.com/ys/getTeamResult.php'
 
+/**
+ * 服务端非 200 时，拒绝原因不一定在 info/tips：
+ * 实测 code 300 会把「暂不支持 XXX 的队伍伤害计算，正在全力适配中」塞在 result 字符串里。
+ * 旧逻辑只翻 info/tips，导致明明是角色不支持，却误报「接口无法访问或返回错误」。
+ */
+function serverErrorMsg (json) {
+  const candidates = [
+    json?.info,
+    json?.tips,
+    json?.msg,
+    typeof json?.result === 'string' ? json.result : '',
+    json?.result?.zdl_tips1,
+    json?.result?.zdl_tips0,
+  ]
+  return candidates.find(v => typeof v === 'string' && v.trim()) || '提瓦特小助手接口无法访问或返回错误'
+}
+
 /** miao 属性 key → 小助手/词条中文短名 */
 const ATTR_CN = {
   hp: '生命值',
@@ -165,7 +182,7 @@ export async function requestTeamDamage(body, timeout = 20000) {
     return { ok: false, msg: '提瓦特小助手返回异常，请稍后重试' }
   }
   if (json.code !== 200 || !json.result) {
-    return { ok: false, msg: json.info || json.tips || '提瓦特小助手接口返回错误' }
+    return { ok: false, msg: serverErrorMsg(json) }
   }
   const r = json.result
   // 队伍不合法（人数不足 / 不支持）时 zdl_result 为空，提示在 zdl_tips1
@@ -912,7 +929,7 @@ export async function requestTeamDamageFanSky(body, timeout = 20000) {
     return { ok: false, msg: '提瓦特小助手接口无法访问或返回错误' }
   }
   if (json.code !== 200 || !json.result) {
-    return { ok: false, msg: json.info || json.tips || '提瓦特小助手接口无法访问或返回错误' }
+    return { ok: false, msg: serverErrorMsg(json) }
   }
   return { ok: true, result: json.result }
 }
