@@ -34,8 +34,7 @@
  *      → combo_intro 回 `玛薇卡E,等待0.5s,Q`。踩过的坑（都实测过）：
  *        · 秒数必须是 **number**，写成字符串 '0.5' 会被判成非法值 → 「暂不支持该队伍伤害计算」；
  *        · 所有角色都能等，不是玛薇卡专属（虽然只有它的 custom 面板里声明了「等」这个技能）；
- *        · 服务端不校验范围：0 / 负数 / 60 秒都收，等待会拉长轴长把 DPS 稀释
- *          （同队 0.05s→68900、0.5s→52232、2s→34450、60s→3690），所以范围在本地卡；
+ *        · 服务端不校验范围：0 / 负数 / 60 秒都收，等待会拉长轴长把 DPS 稀释，所以范围在本地卡；
  *        · 时长只在轴上按档位生效，0.1 与 0.5 有时算出同一个数；
  *        · 可以放在开头、可以连着写、跨角色后归属新角色；数组第三个元素被忽略。
  *    - 弓系角色的重击码：custom 面板里声明成 `gzj`（如夜兰），但**实际传 `gzj` 会被拒**，
@@ -48,13 +47,37 @@
  * 4) 返回 result 关键字段：zdl_result(DPS) / zdl_tips0(总伤与轴长文案) /
  *    zdl_tips2(评级 ACE/S/A/B) / zdl_tips3(超过百分比) / role_list(每人面板摘要) /
  *    chart_data + chart_color(输出占比饼图) / recharge_info(充能与球数) /
- *    advice(逐条伤害，content 形如 `0.9s 钟离e爆发，暴击:5603,不暴击:2001,期望:4522`) /
- *    buff(逐条 buff) / combo_intro(手法文本) / custom(每个角色可选技能面板)。
+ *    advice(逐条伤害) / buff(逐条 buff) / combo_intro(手法文本) / custom(可选技能面板)。
  */
 
 import fetch from 'node-fetch'
-import lodash from 'lodash'
 import { Character, Weapon, ArtifactSet } from '../../miao-plugin/models/index.js'
+import {
+  WAIT_MAX,
+  WAIT_MIN,
+  expandActionCodes,
+  isWaitCode,
+  normalizeSkillCode,
+  parseArtisSets as parseArtisSetsPure,
+  parseCombo as parseComboPure,
+  parseLoadoutMods as parseLoadoutModsPure,
+  parseTalent,
+  serverErrorMsg,
+  skillCodeLabel,
+  teyvatServer,
+} from './teyvatParsers.js'
+
+export {
+  WAIT_MAX,
+  WAIT_MIN,
+  expandActionCodes,
+  isWaitCode,
+  normalizeSkillCode,
+  parseTalent,
+  serverErrorMsg,
+  skillCodeLabel,
+  teyvatServer,
+}
 
 /** 小助手请求头（照小程序，缺 referer 会被拒） */
 const TEYVAT_HEADERS = {
@@ -65,23 +88,6 @@ const TEYVAT_HEADERS = {
 }
 
 const TEAM_API = 'https://api.lelaer.com/ys/getTeamResult.php'
-
-/**
- * 服务端非 200 时，拒绝原因不一定在 info/tips：
- * 实测 code 300 会把「暂不支持 XXX 的队伍伤害计算，正在全力适配中」塞在 result 字符串里。
- * 旧逻辑只翻 info/tips，导致明明是角色不支持，却误报「接口无法访问或返回错误」。
- */
-function serverErrorMsg (json) {
-  const candidates = [
-    json?.info,
-    json?.tips,
-    json?.msg,
-    typeof json?.result === 'string' ? json.result : '',
-    json?.result?.zdl_tips1,
-    json?.result?.zdl_tips0,
-  ]
-  return candidates.find(v => typeof v === 'string' && v.trim()) || '提瓦特小助手接口无法访问或返回错误'
-}
 
 /** miao 属性 key → 小助手/词条中文短名 */
 const ATTR_CN = {
@@ -132,392 +138,124 @@ export const ELEM_CN = {
   dendro: '草',
 }
 
+/** 武器类型 → 中文（提示用，别把 catalyst 这种英文丢给用户看） */
+const WEAPON_TYPE_CN = {
+  sword: '单手剑',
+  claymore: '双手剑',
+  polearm: '长柄武器',
+  bow: '弓',
+  catalyst: '法器',
+}
+
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
 const int = (v) => String(Math.round(num(v)))
 const pct = (v) => `${Math.round(num(v) * 10) / 10}%`
 const unpct = (v) => num(String(v ?? '').replace('%', ''))
 
-/** uid → 小助手 server 写法 */
-export function teyvatServer(uid) {
-  const first = String(uid || '')[0]
-  if (first === '5') return 'cn_qd01'
-  if (first === '6') return 'us'
-  if (first === '7') return 'eur'
-  if (first === '8') return 'asia'
-  if (first === '9') return 'hk'
-  return 'cn_gf01'
-}
-
 /**
- * 请求队伍伤害
- * @param {object} body { uid, server, role_data, custom_combo? }
- * @param {number} [timeout] 毫秒
- * @returns {Promise<{ok: boolean, result?: object, msg?: string}>}
+ * 统一的 POST 请求封装（复用 timeout / JSON 解析 / 错误码提取逻辑）
  */
-export async function requestTeamDamage(body, timeout = 20000) {
+async function postTeamDamage (body, timeout, opts) {
+  const {
+    networkErrMsg,
+    parseErrMsg,
+    emptyBodyMsg,
+    checkZdlResult,
+  } = opts
+
   let text = ''
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeout)
   try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeout)
     const res = await fetch(TEAM_API, {
       method: 'POST',
       headers: TEYVAT_HEADERS,
       body: JSON.stringify(body),
       signal: controller.signal,
     })
-    clearTimeout(timer)
     text = await res.text()
-  } catch (err) {
-    return { ok: false, msg: `提瓦特小助手请求失败，请稍后重试` }
+  } catch (_) {
+    return { ok: false, msg: networkErrMsg }
+  } finally {
+    clearTimeout(timer)
   }
 
-  // 手法里出现服务端不支持的动作时，PHP 直接崩掉、返回空 body
-  if (!text.trim()) {
-    return { ok: false, msg: '小助手拒绝了这套手法（可能某个动作该角色用不了，比如普攻段数超了）' }
+  if (emptyBodyMsg && !text.trim()) {
+    return { ok: false, msg: emptyBodyMsg }
   }
+
   let json
   try {
     json = JSON.parse(text)
   } catch (_) {
-    return { ok: false, msg: '提瓦特小助手返回异常，请稍后重试' }
+    return { ok: false, msg: parseErrMsg }
   }
+
   if (json.code !== 200 || !json.result) {
     return { ok: false, msg: serverErrorMsg(json) }
   }
+
   const r = json.result
-  // 队伍不合法（人数不足 / 不支持）时 zdl_result 为空，提示在 zdl_tips1
-  if (!r.zdl_result && r.zdl_tips1) return { ok: false, msg: r.zdl_tips1 }
-  if (!r.zdl_result) return { ok: false, msg: '小助手没能算出这套队伍的伤害' }
+  if (checkZdlResult) {
+    if (!r.zdl_result && r.zdl_tips1) return { ok: false, msg: r.zdl_tips1 }
+    if (!r.zdl_result) return { ok: false, msg: '小助手没能算出这套队伍的伤害' }
+  }
   return { ok: true, result: r }
 }
 
-/* ────────────────────────────── 技能码 / 手法 ────────────────────────────── */
-
 /**
- * 动作片段匹配表（按优先级，长写法在前）
- * 每项：[正则, (m) => 码数组]
- * 说明：
- * - `a1`…`a9` 里的数字是普攻**第几段**（小助手语义），不是次数
- * - `zj` / `q` 后面的数字是**次数**（这两个动作没有段位概念，`重击5` 就是连点 5 次重击）
- * - `e1` 短按 / `e2` 长按
- * - `等0.5` 是**等待秒数**，出来的码是数组 `['==', 0.5]`（详见文件头第 3 条）
+ * 请求队伍伤害（自定义手法模式）
+ * @param {object} body { uid, server, role_data, custom_combo? }
+ * @param {number} [timeout] 毫秒
+ * @returns {Promise<{ok: boolean, result?: object, msg?: string}>}
  */
-const ACTION_PATTERNS = [
-  // 等待放最前：中文「等/等待」不会和别的动作写法撞
-  [/^等(?:待)?\s*(\d+(?:\.\d+)?)\s*(?:[sS]|秒)?/, (m) => waitCode(m[1])],
-  [/^(?:长按?|大)[eE]/, () => ['e2']],
-  [/^(?:短按?|点|小)[eE]/, () => ['e1']],
-  [/^(?:重击|蓄力攻击|蓄力|[zZ][jJ])\s*([1-9]\d?)?/, (m) => repeat('zj', m[1])],
-  [/^(?:普攻|平[aA]|[aA])\s*([1-9])?/, (m) => [`a${m[1] || 1}`]],
-  [/^(?:元素战技|战技)/, () => ['e']],
-  [/^[eE]\s*([12])?/, (m) => [m[1] ? `e${m[1]}` : 'e']],
-  [/^(?:大招|元素爆发|爆发|[qQ])\s*([1-9]\d?)?/, (m) => repeat('q', m[1])],
-]
-
-const MAX_REPEAT = 20
-
-/** 等待时长的本地限制（服务端不校验，0 和负数、60 秒都收，只会把结果算成没意义的数） */
-export const WAIT_MIN = 0.1
-export const WAIT_MAX = 20
-
-/** 等待码：`['==', 秒数]`，秒数必须是 number（字符串会被服务端判非法） */
-function waitCode(rawSec) {
-  const sec = Math.round(Number(rawSec) * 100) / 100
-  if (!Number.isFinite(sec) || sec < WAIT_MIN || sec > WAIT_MAX) return null
-  return [['==', sec]]
-}
-
-/** 是不是等待码 */
-export function isWaitCode(code) {
-  return Array.isArray(code) && code[0] === '=='
-}
-
-function repeat(code, countRaw) {
-  const n = countRaw ? Number(countRaw) : 1
-  if (!Number.isFinite(n) || n < 1 || n > MAX_REPEAT) return null
-  return Array.from({ length: n }, () => code)
+export async function requestTeamDamage (body, timeout = 20000) {
+  return postTeamDamage(body, timeout, {
+    networkErrMsg: '提瓦特小助手请求失败，请稍后重试',
+    parseErrMsg: '提瓦特小助手返回异常，请稍后重试',
+    // 手法里出现服务端不支持的动作时，PHP 直接崩掉、返回空 body
+    emptyBodyMsg: '小助手拒绝了这套手法（可能某个动作该角色用不了，比如普攻段数超了）',
+    checkZdlResult: true,
+  })
 }
 
 /**
- * 把一段动作文本拆成技能码序列，非法返回 null
- * 支持：单个动作（`e` / `长E` / `a3` / `重击`）、连写（`eq` / `a1a2` / `ezj`）、
- *      次数（`重击5` / `q2` / `a1*3` / `e2x2` / `q3次`）、等待（`等0.5` / `等待0.5s`）
- * @returns {(string|['==', number])[] | null}
+ * FanSky_Qs 原版请求判定：code 200 + result 存在就算成功，
+ * 不再把 zdl_tips1 当成「队伍不支持」主动拦截，交由上层尝试 buildAutoCombo 兜底。
  */
-export function expandActionCodes(raw) {
-  const text = String(raw || '').trim()
-  if (!text) return null
-
-  // 通用重复后缀：*N / xN / ×N / N次（作用于前面整段）
-  const rep = text.match(/^(.+?)\s*(?:[*xX×]\s*([1-9]\d?)|([1-9]\d?)\s*次)$/)
-  if (rep) {
-    const base = expandActionCodes(rep[1])
-    const n = Number(rep[2] || rep[3])
-    if (!base || n < 1 || n > MAX_REPEAT || base.length * n > MAX_REPEAT * 2) return null
-    return Array.from({ length: n }, () => base).flat()
-  }
-
-  const codes = []
-  let rest = text
-  while (rest) {
-    let matched = false
-    for (const [re, toCodes] of ACTION_PATTERNS) {
-      const m = rest.match(re)
-      if (!m || !m[0]) continue
-      const part = toCodes(m)
-      if (!part) return null
-      codes.push(...part)
-      rest = rest.slice(m[0].length).replace(/^[\s+·、]+/, '')
-      matched = true
-      break
-    }
-    if (!matched) return null
-  }
-  return codes.length ? codes : null
+export async function requestTeamDamageFanSky (body, timeout = 20000) {
+  return postTeamDamage(body, timeout, {
+    networkErrMsg: '提瓦特小助手接口无法访问或返回错误',
+    parseErrMsg: '提瓦特小助手接口无法访问或返回错误',
+    emptyBodyMsg: '',
+    checkZdlResult: false,
+  })
 }
 
-/**
- * 规范化单个技能码：兼容大小写与中文写法，非法或含多个动作时返回 ''
- * 合法输出：q / e / e1 / e2 / zj / a1..a9（等待码是数组，不从这里出，走 expandActionCodes）
- */
-export function normalizeSkillCode(raw) {
-  const codes = expandActionCodes(raw)
-  const only = codes?.length === 1 ? codes[0] : ''
-  return typeof only === 'string' ? only : ''
+/* ──────────────────────── 技能码 / 手法 / 换装（绑定 miao 模型） ──────────────────────── */
+
+export function parseCombo (tokens, team) {
+  return parseComboPure(tokens, team, (name) => Character.get(name))
 }
 
-/** 技能码 → 展示名（本地兜底用，正常走接口返回的 combo_intro） */
-export function skillCodeLabel(code) {
-  if (isWaitCode(code)) return `等待${code[1]}s`
-  if (code === 'q') return 'Q'
-  if (code === 'e') return 'E'
-  if (code === 'e1') return '短E'
-  if (code === 'e2') return '长E'
-  if (code === 'zj') return '重击'
-  if (/^a\d$/.test(code)) return code.toUpperCase()
-  return code
+export function parseArtisSets (text) {
+  return parseArtisSetsPure(text, (name) => ArtifactSet.get(name))
 }
 
-/**
- * 解析手法 token 列表
- * token 形如：班尼特e / 希诺宁e / a1 / q / 火神q / 钟离长E / 香菱重击 /
- *            班尼特eq（连写） / 重击5（次数） / a1*3 / 等0.5（等待）
- * 省略角色名时沿用上一个角色（和小程序、图里的写法一致）
- *
- * @param {string[]} tokens
- * @param {{name: string, no: number}[]} team role_data 顺序（no 为 1-based）
- * @returns {{combo: (string|number|['==', number])[], actions: string[], error?: string}}
- */
-export function parseCombo(tokens, team) {
-  const combo = []
-  const actions = []
-  let cur = 0
-  let realActions = 0
-
-  const findNo = (name) => {
-    const char = Character.get(name)
-    const std = char?.name || name
-    const hit = team.find((t) => t.name === std || t.name === name)
-    return hit ? hit.no : 0
-  }
-
-  for (const token of tokens) {
-    const raw = String(token || '').trim()
-    if (!raw) continue
-
-    // 先整体当动作试一次（纯 a1 / q / 重击5 / eq / 等0.5 这类）
-    let codes = expandActionCodes(raw)
-    let roleName = ''
-    if (!codes) {
-      // 角色名 + 动作：从右往左切，取最长能识别成角色名的前缀
-      for (let i = raw.length - 1; i >= 1; i--) {
-        const c = expandActionCodes(raw.slice(i))
-        if (!c) continue
-        const prefix = raw.slice(0, i)
-        if (!Character.get(prefix) && !findNo(prefix)) continue
-        codes = c
-        roleName = prefix
-        break
-      }
-    }
-    if (!codes) {
-      // 「等xx」写了但超范围时单独说清楚，不然只会得到一句「看不懂」
-      if (/^等(?:待)?\s*\d/.test(raw)) {
-        return {
-          combo: [],
-          actions: [],
-          error: `等待时间只能写 ${WAIT_MIN} ~ ${WAIT_MAX} 秒，比如 等0.5`,
-        }
-      }
-      return { combo: [], actions: [], error: `手法里的「${raw}」看不懂` }
-    }
-
-    if (roleName) {
-      const no = findNo(roleName)
-      if (!no) return { combo: [], actions: [], error: `手法里的「${roleName}」不在这支队伍里` }
-      if (no !== cur) {
-        combo.push(no)
-        cur = no
-      }
-    } else if (!cur) {
-      // 首个动作没写角色名：默认队伍第一位
-      cur = 1
-      combo.push(1)
-    }
-    for (const code of codes) {
-      combo.push(code)
-      if (!isWaitCode(code)) realActions++
-      actions.push(`${team[cur - 1]?.name || ''}${skillCodeLabel(code)}`)
-    }
-  }
-
-  if (!combo.length) return { combo: [], actions: [] }
-  if (!realActions) {
-    return { combo: [], actions: [], error: '手法里只有等待，还得写上要放的技能才行' }
-  }
-  if (actions.length < 2) {
-    return { combo: [], actions: [], error: '自定义手法至少要写 2 个动作，只写 1 个的话小助手会忽略' }
-  }
-  return { combo, actions }
-}
-
-/* ────────────────────────────── 换装解析 ────────────────────────────── */
-
-const CN_NUM = { 零: 0, 〇: 0, 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6 }
-
-/** 天赋写法 → [a, e, q] */
-function parseTalent(text) {
-  const s = String(text).replace(/[^\d\-/,，]/g, '')
-  const parts = s.split(/[-/,，]+/).filter(Boolean)
-  if (parts.length >= 3) return parts.slice(0, 3).map((v) => Math.min(15, Math.max(1, Number(v))))
-  const digits = parts.join('')
-  // 101313 / 91010 这种连写：优先按 2 位一组，长度 3 时按 1 位一组
-  if (digits.length === 6) {
-    return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 6)].map(Number)
-  }
-  if (digits.length === 3) return digits.split('').map(Number)
-  if (digits.length === 4) {
-    // 1013 → 无法判断，按「a=10, e=1, q=3」不合理，直接均分成两位+两位并把 a 沿用
-    return [Number(digits.slice(0, 2)), Number(digits.slice(2, 4)), Number(digits.slice(2, 4))]
-  }
-  if (digits) {
-    // ⚠️ 必须夹到 1..15（上面三条分支都有夹取，这里原先漏了）。
-    // 5 位连写（`91010`）是歧义写法，不夹取会得出 [91010,91010,91010]，
-    // 小助手直接回「暂不支持该队伍伤害计算」—— 用户看到的是「把其中一位换成
-    // 明确的输出位再试试」，完全被误导（其实跟队伍构成无关，是天赋值非法）。
-    // 想写天赋就用 3 位（`999`）或 6 位（`101313`），别用 5 位。
-    const v = Math.min(15, Math.max(1, Number(digits)))
-    return Number.isFinite(v) ? [v, v, v] : null
-  }
-  return null
-}
-
-/** '4千岩' / '千岩4' / '2追忆2如雷' / '千岩牢固4' / '绝缘'(不写件数按 4 件) → [{name, num}] */
-function parseArtisSets(text) {
-  const s = String(text).trim()
-  if (!s) return null
-  // 不带件数：整串就是套装名，按 4 件套算（用户嘴上说「换绝缘」基本都是指 4 件）
-  if (!/\d/.test(s)) {
-    const only = ArtifactSet.get(s)
-    return only?.name ? [{ name: only.name, num: 4 }] : null
-  }
-  const chunks = s.match(/\d+[^\d]+|[^\d]+\d+/g)
-  if (!chunks) return null
-  const sets = []
-  for (const chunk of chunks) {
-    const m = chunk.match(/^(\d+)\s*(.+)$/) || chunk.match(/^(.+?)\s*(\d+)$/)
-    if (!m) return null
-    const [a, b] = [m[1], m[2]]
-    const count = /^\d+$/.test(a) ? Number(a) : Number(b)
-    const name = /^\d+$/.test(a) ? b : a
-    const set = ArtifactSet.get(String(name).trim())
-    if (!set?.name) return null
-    if (![2, 4, 5].includes(count)) return null
-    sets.push({ name: set.name, num: count === 5 ? 4 : count })
-  }
-  if (!sets.length) return null
-  if (lodash.sumBy(sets, 'num') > 5) return null
-  return sets
-}
-
-/**
- * 解析单个角色的换装描述（「换」之后的部分）
- * 支持：六命 / 6命 / 命座6 ； 精5 / 精炼5 ； 天赋101313 ； 90级 ；
- *       武器名（含别名，如 讨龙 / 息灾）； 专武（按角色名查 miao 的「X专武」别名）；
- *       圣遗物套装（4千岩 / 2追忆2如雷 / 绝缘）
- * @param {string[]} list 「换」分段后的描述
- * @param {string} [charName] 角色标准名，用于把裸写的「专武」补成「X专武」
- * @returns {{mods: object, unknown: string[]}}
- */
-export function parseLoadoutMods(list, charName = '') {
-  const mods = {}
-  const unknown = []
-  for (const rawItem of list) {
-    const item = String(rawItem || '').trim()
-    if (!item) continue
-
-    // 命座
-    let m = item.match(/^(?:命座)?\s*([0-6零〇一二三四五六])\s*命?$/)
-    if (m && /命/.test(item)) {
-      mods.cons = m[1] in CN_NUM ? CN_NUM[m[1]] : Number(m[1])
-      continue
-    }
-    // 精炼
-    m = item.match(/^(?:精炼?|r|R)\s*([1-5])\s*(?:阶|精)?$/) || item.match(/^([1-5])\s*精(?:炼)?$/)
-    if (m) {
-      mods.affix = Number(m[1])
-      continue
-    }
-    // 天赋
-    m = item.match(/^(?:天赋|技能)\s*([\d\-/,，]+)$/)
-    if (m) {
-      const t = parseTalent(m[1])
-      if (t) {
-        mods.talent = t
-        continue
-      }
-    }
-    // 等级
-    m = item.match(/^(?:等级)?\s*(\d{1,2})\s*级$/)
-    if (m) {
-      mods.level = Math.min(90, Math.max(1, Number(m[1])))
-      continue
-    }
-    // 专武：miao 的武器别名表里就收了「玛薇卡专武」这种写法，补上角色名去查即可
-    if (/^(?:专武|专属武器|专属)$/.test(item)) {
-      const own = charName ? Weapon.get(`${charName}专武`) : null
-      if (own?.name) {
-        mods.weapon = own.name
-        continue
-      }
-      unknown.push(charName ? `${item}（没查到${charName}的专武，请直接写武器名）` : item)
-      continue
-    }
-    // 武器（含别名）。放在圣遗物之前：武器名更具体，「息灾」这类不会被套装别名抢走；
-    // 反过来「绝缘」这种只有套装叫得上名字的词，Weapon.get 会落空、再交给套装解析
-    const weapon = Weapon.get(item)
-    if (weapon?.name) {
-      mods.weapon = weapon.name
-      continue
-    }
-    // 圣遗物套装
-    const sets = parseArtisSets(item)
-    if (sets) {
-      mods.artis = sets
-      continue
-    }
-    unknown.push(item)
-  }
-  return { mods, unknown }
+export function parseLoadoutMods (list, charName = '') {
+  return parseLoadoutModsPure(list, charName, {
+    resolveWeapon: (name) => Weapon.get(name),
+    resolveArtisSet: (name) => ArtifactSet.get(name),
+  })
 }
 
 /** 武器副词条 key → 作用到 role_data 的方式 */
-function applyWeaponBonus(roleData, key, value, sign) {
+function applyWeaponBonus (roleData, key, value, sign) {
   const v = num(value) * sign
   if (!v) return
   switch (key) {
     case 'atkPct':
-      // 服务端只认 base_attack，攻击% 折算成固定攻击（近似，误差在圣遗物攻击%的叠乘上）
+      // 服务端只认 base_attack，攻击% 折算成固定攻击（近似，对班尼特/九条等吃白值的拐位会有误差）
       roleData.base_attack = int(num(roleData.base_attack) * (1 + v / 100))
       break
     case 'hpPct':
@@ -548,27 +286,15 @@ function applyWeaponBonus(roleData, key, value, sign) {
 
 /**
  * 武器等级上限。
- * ⚠️ 口径跟 miao 保持一致（`miao-plugin/models/Weapon.js` 的 `get maxLv()`）：
- * **1~2 星才封顶 70，3 星及以上都是 90**。原先写成 `star >= 4 ? 90 : 70`，
- * 把三星武器错压到 70 级 —— 讨龙英杰谭/黑缨枪/白缨枪这些高频三星全中，
- * 攻击力白值少算 80~92 点（白缨枪 309→401），是实打实的数值错误。
+ * 口径跟 miao 保持一致（1~2 星封顶 70，3 星及以上 90）。
  */
 const weaponMaxLevel = (star) => (num(star) <= 2 ? 70 : 90)
-
-/** 武器类型 → 中文（提示用，别把 catalyst 这种英文丢给用户看） */
-const WEAPON_TYPE_CN = {
-  sword: '单手剑',
-  claymore: '双手剑',
-  polearm: '长柄武器',
-  bow: '弓',
-  catalyst: '法器',
-}
 
 /**
  * 把换装应用到 role_data（同时更新渲染用的 panel）
  * @returns {{labels: string[], warns: string[]}} labels 用于出图标注
  */
-export function applyLoadoutMods(roleData, panel, mods, profile) {
+export function applyLoadoutMods (roleData, panel, mods, profile) {
   const labels = []
   const warns = []
   if (!mods || !Object.keys(mods).length) return { labels, warns }
@@ -613,11 +339,9 @@ export function applyLoadoutMods(roleData, panel, mods, profile) {
       const newLevel = Math.min(oldLevel, weaponMaxLevel(newW.star))
       const oldAttr = oldW?.calcAttr?.(oldLevel)
       const newAttr = newW.calcAttr?.(newLevel)
-      // 白值差：服务端不算武器白值，得我们自己搬
       if (oldAttr?.atkBase && newAttr?.atkBase) {
         roleData.base_attack = int(num(roleData.base_attack) - oldAttr.atkBase + newAttr.atkBase)
       }
-      // 副词条：先退掉旧武器的，再加上新武器的
       if (oldAttr?.attr?.key) applyWeaponBonus(roleData, oldAttr.attr.key, oldAttr.attr.value, -1)
       if (newAttr?.attr?.key) applyWeaponBonus(roleData, newAttr.attr.key, newAttr.attr.value, 1)
 
@@ -640,12 +364,12 @@ export function applyLoadoutMods(roleData, panel, mods, profile) {
   }
 
   if (mods.artis) {
-    roleData.artifacts = mods.artis.map((s) => `${s.name}${s.num}`).join('+')
+    roleData.artifacts = mods.artis.map(s => `${s.name}${s.num}`).join('+')
     if (panel) {
       panel.relicSet = {}
       for (const s of mods.artis) panel.relicSet[s.name] = s.num
     }
-    labels.push(mods.artis.map((s) => `${s.num}${s.name}`).join('+'))
+    labels.push(mods.artis.map(s => `${s.num}${s.name}`).join('+'))
   }
 
   return { labels, warns }
@@ -653,14 +377,57 @@ export function applyLoadoutMods(roleData, panel, mods, profile) {
 
 /* ────────────────────────── miao 面板 → 小助手 role_data ────────────────────────── */
 
+/** getArtisMark() 偶尔会因面板数据缺字段抛错，兜一下 */
+function safeArtisMark (profile) {
+  try {
+    return profile.getArtisMark() || {}
+  } catch (_) {
+    return {}
+  }
+}
+
+/** 构造 artifacts 字符串与 artifacts_detail 明细（两条口径共用） */
+function buildArtifactsPayload (profile, artisMark) {
+  const artifacts = Object.entries(artisMark.sets || {})
+    .map(([name, cnt]) => `${name}${cnt}`)
+    .join('+')
+
+  const detail = []
+  const artis = profile.artis?.artis || {}
+  let idx = 0
+  for (const key of Object.keys(artis)) {
+    const arti = artis[key]
+    if (!arti) continue
+    const mark = artisMark.artis?.[key] || {}
+    const item = {
+      artifacts_name: arti.name || '',
+      artifacts_type: ARTI_POS[idx] || '',
+      level: num(arti.level),
+      maintips: ATTR_CN[arti.main?.key] || '',
+      mainvalue: String(mark.main?.value ?? '').replace(/,/g, ''),
+    }
+    const attrs = arti.attrs || {}
+    let t = 0
+    for (const attKey of Object.keys(attrs)) {
+      t++
+      const sub = attrs[attKey] || {}
+      const value = String(mark.attrs?.[attKey]?.value ?? '').replace(/,/g, '')
+      item[`tips${t}`] = `${ATTR_CN[sub.key] || ''}+${value}`
+    }
+    detail.push(item)
+    idx++
+  }
+  return { artifacts, detail }
+}
+
 /**
- * miao profile → 小助手 role_data 项
- * 字段与部位名都要照小助手的写法，长名 / 英文 key 一律不认。
+ * miao profile → 小助手 role_data 项（xhh 自定义手法口径）
  */
-export function profileToRoleData(profile, uid) {
+export function profileToRoleData (profile, uid) {
   const attr = profile.attr || {}
   const base = profile.base || {}
   const artisMark = safeArtisMark(profile)
+  const { artifacts, detail } = buildArtifactsPayload(profile, artisMark)
 
   const data = {
     uid: String(uid),
@@ -687,61 +454,22 @@ export function profileToRoleData(profile, uid) {
     ability1: num(profile.talent?.a?.level) || 1,
     ability2: num(profile.talent?.e?.level) || 1,
     ability3: num(profile.talent?.q?.level) || 1,
+    artifacts,
+    artifacts_detail: detail,
   }
 
-  // 元素伤害加成：只给本元素填 dmg，其余 0
   for (const [field, key] of Object.entries(DMG_FIELDS)) {
     if (field === 'physical_dmg') continue
     data[field] = pct(profile.elem === key ? attr.dmg : 0)
   }
   data.physical_dmg = pct(attr.phy)
-
-  // 套装：'沉沦之心4' / 'A2+B2'
-  data.artifacts = Object.entries(artisMark.sets || {})
-    .map(([name, cnt]) => `${name}${cnt}`)
-    .join('+')
-
-  // 圣遗物词条明细
-  const detail = []
-  const artis = profile.artis?.artis || {}
-  let idx = 0
-  for (const key of Object.keys(artis)) {
-    const arti = artis[key]
-    if (!arti) continue
-    const mark = artisMark.artis?.[key] || {}
-    const item = {
-      artifacts_name: arti.name || '',
-      artifacts_type: ARTI_POS[idx] || '',
-      level: num(arti.level),
-      maintips: ATTR_CN[arti.main?.key] || '',
-      mainvalue: String(mark.main?.value ?? '').replace(/,/g, ''),
-    }
-    const attrs = arti.attrs || []
-    attrs.forEach((sub, i) => {
-      const value = String(mark.attrs?.[i]?.value ?? '').replace(/,/g, '')
-      item[`tips${i + 1}`] = `${ATTR_CN[sub.key] || ''}+${value}`
-    })
-    detail.push(item)
-    idx++
-  }
-  data.artifacts_detail = detail
   return data
-}
-
-/** getArtisMark() 偶尔会因面板数据缺字段抛错，兜一下 */
-function safeArtisMark(profile) {
-  try {
-    return profile.getArtisMark() || {}
-  } catch (_) {
-    return {}
-  }
 }
 
 /**
  * miao profile → 出图用的角色面板
- * 与 role_data 分开：出图要图标路径、评分、套装件数这些接口不返回的东西。
  */
-export function profileToPanel(profile) {
+export function profileToPanel (profile) {
   const attr = profile.attr || {}
   const artisMark = safeArtisMark(profile)
   const talent = profile.talent || {}
@@ -793,21 +521,10 @@ export function profileToPanel(profile) {
 
 /* ───────────── FanSky_Qs 原版面板转换（无自定义手法时使用） ───────────── */
 
-/** FanSky_Qs 原 attrsKeys：小助手只认这些短名 */
-const FAN_ATTR_CN = {
-  def: '防御力', defPlus: '防御力',
-  hpPlus: '生命值', hp: '生命值',
-  atkPlus: '攻击力', atk: '攻击力',
-  recharge: '元素充能效率', mastery: '元素精通',
-  cpct: '暴击率', cdmg: '暴击伤害', heal: '治疗加成',
-  pyro: '火', hydro: '水', cryo: '冰', electro: '雷',
-  anemo: '风', geo: '岩', phy: '物理', dendro: '草',
-}
-
-// 严格照搬 miao 的 Format，别再用 toLocaleString / Math.round 近似：
-// Format.int   = parseInt(d)                      ← 截断，不是四舍五入
+// 严格照搬 miao 的 Format：
+// Format.int   = parseInt(d)（截断，不是四舍五入）
 // Format.comma = parseFloat((num*1).toFixed(fix)) 后再插千分位
-// Format.pct   = (num*1).toFixed(fix) + '%'       ← miao 的 attr 已是百分数，别再 ×100
+// Format.pct   = (num*1).toFixed(fix) + '%'（miao 的 attr 已是百分数，别再 ×100）
 const fanInt = (v) => parseInt(v)
 const fanComma = (v, fix = 0) => {
   const n = parseFloat((num(v) * 1).toFixed(fix))
@@ -819,24 +536,22 @@ const fanPct = (v) => `${(num(v) * 1).toFixed(1)}%`
 
 /**
  * 照搬 FanSky_Qs 的 covProfileTeyvatData。
- * 无自定义手法时走这条路径：服务端对 role_data 的字段口径与原版一致，
- * 部分队伍用 xhh 的转换会被判「暂不支持该队伍」，原版不会。
+ * 无自定义手法时走这条路径，字段口径与原版完全一致。
  */
-export function profileToRoleDataFanSky(profile, uid) {
+export function profileToRoleDataFanSky (profile, uid) {
   const a = profile.attr || {}
   const base = profile.base || {}
+  const artisMark = safeArtisMark(profile)
+  const { artifacts, detail } = buildArtifactsPayload(profile, artisMark)
+
   const attr = {}
   for (const key of ['hp', 'def', 'atk', 'mastery']) {
     const d = key === 'hp' ? 0 : 1
     attr[key] = fanComma(a[key], d)
     attr[`${key}Base`] = fanComma(base[key], d)
-    attr[`${key}Plus`] = fanComma(num(a[key]) - num(base[key]), d)
   }
-  for (const key of ['cpct', 'cdmg', 'recharge', 'dmg']) {
-    const key2 = key === 'dmg' && a.phy > a.dmg ? 'phy' : key
-    attr[key] = fanPct(a[key2])
-    attr[`${key}Base`] = fanPct(base[key2])
-    attr[`${key}Plus`] = fanPct(num(a[key2]) - num(base[key2]))
+  for (const key of ['cpct', 'cdmg', 'recharge']) {
+    attr[key] = fanPct(a[key])
   }
 
   const data = {
@@ -861,85 +576,24 @@ export function profileToRoleDataFanSky(profile, uid) {
     ability1: profile.talent?.a?.level,
     ability2: profile.talent?.e?.level,
     ability3: profile.talent?.q?.level,
+    artifacts,
+    artifacts_detail: detail,
   }
 
-  // 原版这里直接用 a.dmg（不是上面带物理回退的 attr.dmg）：
-  // 物理角色别把物理伤害百分比灌进元素加成字段，服务端会当非法数据。
+  // 原版这里直接用 a.dmg（不做物理回退），避免把物理伤害百分比灌进元素加成字段
   for (const [field, key] of Object.entries(DMG_FIELDS)) {
     data[field] = profile.elem === key ? fanPct(a.dmg) : fanPct(0)
   }
   data.physical_dmg = fanPct(a.phy)
-
-  const artisMark = safeArtisMark(profile)
-  data.artifacts = Object.entries(artisMark.sets || {})
-    .map(([name, cnt]) => `${name}${cnt}`)
-    .join('+')
-
-  const detail = []
-  let idx = 0
-  const artis = profile.artis?.artis || {}
-  for (const key of Object.keys(artis)) {
-    const arti = artis[key]
-    if (!arti) continue
-    const mark = artisMark.artis?.[key] || {}
-    const item = {
-      artifacts_name: arti.name,
-      artifacts_type: ARTI_POS[idx] || '',
-      level: arti.level,
-      maintips: FAN_ATTR_CN[arti.main?.key] || '',
-      mainvalue: String(mark.main?.value ?? '').replace(/,/g, ''),
-    }
-    let t = 0
-    for (const attKey of Object.keys(arti.attrs || {})) {
-      t++
-      const sub = arti.attrs[attKey] || {}
-      item[`tips${t}`] = `${FAN_ATTR_CN[sub.key] || ''}+${String(mark.attrs?.[attKey]?.value ?? '').replace(/,/g, '')}`
-    }
-    detail.push(item)
-    idx++
-  }
-  data.artifacts_detail = detail
   return data
-}
-
-/**
- * FanSky_Qs 原版请求判定：code 200 + result 存在就算成功，
- * 不再把 zdl_tips1 当成「队伍不支持」主动拦截（这是 xhh 封装加的）。
- */
-export async function requestTeamDamageFanSky(body, timeout = 20000) {
-  let text = ''
-  try {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeout)
-    const res = await fetch(TEAM_API, {
-      method: 'POST',
-      headers: TEYVAT_HEADERS,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
-    clearTimeout(timer)
-    text = await res.text()
-  } catch (_) {
-    return { ok: false, msg: '提瓦特小助手接口无法访问或返回错误' }
-  }
-  let json
-  try {
-    json = JSON.parse(text)
-  } catch (_) {
-    return { ok: false, msg: '提瓦特小助手接口无法访问或返回错误' }
-  }
-  if (json.code !== 200 || !json.result) {
-    return { ok: false, msg: serverErrorMsg(json) }
-  }
-  return { ok: true, result: json.result }
 }
 
 /**
  * 小助手没给推荐轴（zdl_result 为空）时，用返回里的 custom[].skill 自动组一条默认轴。
  * 服务端对 custom_combo 的容忍度远高于内置推荐轴库，这样用户不写手法也能出图。
- * 用不到的角色（没声明 E/Q）跳过，凑不到 2 个动作就返回 null。
+ * 若 custom 字段缺失或凑不到 2 个动作，则兜底给每位角色补一条 E+Q。
  */
-export function buildAutoCombo(result, count = 4) {
+export function buildAutoCombo (result, count = 4) {
   const customs = Array.isArray(result?.custom) ? result.custom : []
   const combo = []
   for (let i = 1; i <= Math.min(count, 4); i++) {
@@ -956,7 +610,6 @@ export function buildAutoCombo(result, count = 4) {
   }
   const actions = combo.filter(v => typeof v === 'string')
   if (actions.length < 2) {
-    // custom 字段缺失时的兜底：给每个人补 E+Q
     const generic = []
     for (let i = 1; i <= Math.min(count, 4); i++) generic.push(i, 'e', i, 'q')
     return generic

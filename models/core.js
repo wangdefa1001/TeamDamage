@@ -205,9 +205,8 @@ export async function team (e, body, uid, detail) {
   // 用户依然不用写手法也能出图。这是 FanSky_Qs 原版没有的兜底，只在失败时触发。
   let autoCombo = null
   if (useFanSky && res.ok && !res.result?.zdl_result) {
-    logger.warn(`[TeamDamage/no-axis] UID${uid} ${members.map(m => m.char.name).join('|')}`)
-    logger.warn(`[TeamDamage/request] ${JSON.stringify(requestBody)}`)
     const fallback = buildAutoCombo(res.result, members.length)
+    logger.warn(`[TeamDamage/no-axis] UID${uid} ${members.map(m => m.char.name).join('|')} auto=${JSON.stringify(fallback)}`)
     if (fallback) {
       const retry = await requestTeamDamageFanSky({ ...requestBody, custom_combo: fallback }, 20000)
       if (retry.ok && retry.result?.zdl_result) {
@@ -235,11 +234,6 @@ export async function team (e, body, uid, detail) {
 
   // 用原插件的转换函数生成原模板需要的数据结构
   const data = await simpleTeamDamageRes(res.result, panels)
-  for (const key in panels) {
-    if (data.avatars?.[key] && panels[key].weapon?.imgPath) {
-      data.avatars[key].weapon.imgPath = panels[key].weapon.imgPath
-    }
-  }
 
   const ScreenData = screenData(e, data, detail)
   const img = await puppeteer.screenshot('TeamDamage', ScreenData)

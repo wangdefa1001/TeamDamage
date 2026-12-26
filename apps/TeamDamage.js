@@ -78,7 +78,7 @@ export class TeamDamage extends plugin {
       uid: await getSelfUid(e),
       qq,
       qqname: e.sender?.card || e.sender?.nickname || String(qq),
-      theme: 'light',
+      theme: 'dark',
       bgImage: '',
       generatedAt: `${p2(now.getMonth() + 1)}-${p2(now.getDate())} ${p2(now.getHours())}:${p2(now.getMinutes())}`,
       ppath: `${RES_PATH}/`,

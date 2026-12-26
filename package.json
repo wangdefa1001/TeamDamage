@@ -4,6 +4,13 @@
   "description": "从 FanSky_Qs 单独抽取的队伍伤害功能（Yunzai-Bot / Miao-Yunzai）",
   "author": "extracted from FanSky_Qs by AFanSKyQs",
   "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check index.js && node --check apps/TeamDamage.js && node --check models/core.js && node --check models/ReturnTeamArr.js && node --check models/helpData.js && node --check models/paths.js && node --check models/simpleTeamDamageRes.js && node --check models/teyvatDamage.js && node --check models/teyvatParsers.js"
+  },
   "dependencies": {
     "lodash": "^4.17.21",
     "node-fetch": "^2.7.0",
