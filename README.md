@@ -107,3 +107,7 @@ npm test        # 纯函数解析器单元测试（使用 Node 内置 node:test�
 - [FanSky_Qs](https://gitee.com/FanSky_Qs/FanSky_Qs)：原版队伍伤害功能与出图模板
 - [xhh-TL-modules](https://gitee.com/longhengmu/xhh-TL-modules)：自定义手法与换装模拟
 - [提瓦特小助手](https://api.lelaer.com/)：伤害计算接口
+
+## 许可
+
+因上游 [FanSky_Qs](https://gitee.com/FanSky_Qs/FanSky_Qs) 明确要求**严禁用于任何商业用途**，本仓库采用与上游兼容的**非商业使用许可说明**，详见 [LICENSE](./LICENSE)。
